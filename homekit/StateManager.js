@@ -19,15 +19,17 @@ module.exports = (device, platform) => {
 			device.state.Power = state.Power
 		if (state.Temperature && device.state.Temperature !== state.Temperature)
 			device.state.Temperature = state.Temperature
-		if (state.targetTemperature && device.state.targetTemperature !== state.targetTemperature)
+		// right after the user changed the dial, keep the user's choice instead of the (possibly stale) server value
+		const userEditing = isUserEditing()
+		if (!userEditing && state.targetTemperature && device.state.targetTemperature !== state.targetTemperature)
 			device.state.targetTemperature = state.targetTemperature
 		if (state.showerTemperature)
 			device.state.showerTemperature = state.showerTemperature
 
 
-		if (device.hotWaterSensor && device.boilRequested === true && device.state.targetTemperature <= device.state.Temperature) {
+		if (device.hotWaterSensor && device.SensorService && device.boilTarget && device.state.Temperature >= device.boilTarget) {
 			log.easyDebug(`"Hot Water" is ready for ${device.deviceName}`)
-			device.boilRequested = false
+			device.boilTarget = null
 			device.SensorService.getCharacteristic(device.SensorCharacteristic).updateValue(1)
 			setTimeout(() => {
 				device.SensorService.getCharacteristic(device.SensorCharacteristic).updateValue(0)
@@ -47,12 +49,14 @@ module.exports = (device, platform) => {
 				device.ThermostatService.getCharacteristic(device.customCharacteristic.ValvePosition).updateValue(100)
 			}
 		} else {
-			if (device.state.fixedTemperature === 'ON')
+			if (device.state.fixedTemperature === 'ON' || userEditing)
 				device.ThermostatService.getCharacteristic(Characteristic.TargetHeatingCoolingState).updateValue(1)
 			else
 				device.ThermostatService.getCharacteristic(Characteristic.TargetHeatingCoolingState).updateValue(0)
 
-			device.boilRequested = false
+			// boiler is fully off (and not just about to start): forget the pending "hot water" request
+			if (device.state.fixedTemperature !== 'ON' && !userEditing)
+				device.boilTarget = null
 			device.ThermostatService.getCharacteristic(Characteristic.CurrentHeatingCoolingState).updateValue(0)
 			if (device.loggingService) {
 				const setTempToReport = device.state.fixedTemperature === 'ON' ? device.state.targetTemperature : 0
@@ -80,9 +84,41 @@ module.exports = (device, platform) => {
 	}
 
 	const setUpdate = (res) => {
-		const state = res.Status
+		const state = res && res.Status
 		if (state)
 			setTimeout(() => updateDeviceState(state), 1000)
+	}
+
+	// How long to trust the user's dial choice over values coming back from the server
+	const USER_EDIT_GRACE_MS = 60000
+	// The Home app sends "turn on" and "new temperature" as separate writes. Wait a moment
+	// so both arrive and only one request (with the final temperature) goes to the boiler.
+	const HEAT_DEBOUNCE_MS = 1500
+
+	const isUserEditing = () => !!device.userEditUntil && Date.now() < device.userEditUntil
+	const markUserEdit = () => { device.userEditUntil = Date.now() + USER_EDIT_GRACE_MS }
+
+	const cancelPendingHeat = () => {
+		if (device.pendingHeatTimer) {
+			clearTimeout(device.pendingHeatTimer)
+			device.pendingHeatTimer = null
+		}
+	}
+
+	const scheduleHeat = () => {
+		cancelPendingHeat()
+		device.pendingHeatTimer = setTimeout(() => {
+			device.pendingHeatTimer = null
+			const temp = device.state.targetTemperature || 37
+			device.boilTarget = temp
+			log.easyDebug(`Setting Device ${device.deviceName} with Temperature ${temp}ºC`)
+			dolphinApi.setFixedTemperature(device.deviceName, temp)
+				.then(setUpdate)
+				.catch(err => {
+					log.error('The plugin could not set the state - ERROR OCCURRED:')
+					log.error(err.message || err.stack)
+				})
+		}, HEAT_DEBOUNCE_MS)
 	}
 
 	return {
@@ -97,7 +133,7 @@ module.exports = (device, platform) => {
 						log.error(err.message || err.stack || err)
 						device.ThermostatService.getCharacteristic(Characteristic.CurrentHeatingCoolingState).updateValue(HapError())
 						if (device.SensorService)
-							device.ThermostatService.getCharacteristic(device.SensorCharacteristic).updateValue(HapError())
+							device.SensorService.getCharacteristic(device.SensorCharacteristic).updateValue(HapError())
 						if (device.enableShowerSwitches)
 							for (const switchDrop of Object.keys(device.showerSwitches))
 								device.showerSwitches[switchDrop].getCharacteristic(Characteristic.On).updateValue(HapError())
@@ -123,7 +159,9 @@ module.exports = (device, platform) => {
 		set: {
 			TargetHeatingCoolingState: (state) => {
 				if (!state) {
-					device.boilRequested = false
+					cancelPendingHeat()
+					device.boilTarget = null
+					device.userEditUntil = null
 					log.easyDebug(`Turning OFF Device ${device.deviceName}`)
 					return dolphinApi.turnOff(device.deviceName)
 						.then(setUpdate)
@@ -132,30 +170,23 @@ module.exports = (device, platform) => {
 							log.error(err.message || err.stack)
 						})
 				} else {
-					device.boilRequested = true
-					log.easyDebug(`Turning ON Device ${device.deviceName} with Temperature ${device.state.targetTemperature || 37}ºC`)
-					return dolphinApi.setFixedTemperature(device.deviceName, device.state.targetTemperature || 37)
-						.then(setUpdate)
-						.catch(err => {
-							log.error('The plugin could not set the state - ERROR OCCURRED:')
-							log.error(err.message || err.stack)
-						})
+					markUserEdit()
+					log.easyDebug(`Turning ON Device ${device.deviceName}`)
+					scheduleHeat()
+					return Promise.resolve()
 				}
 			},
-		
+
 			TargetTemperature: (temp) => {
-				device.boilRequested = true
-				log.easyDebug(`Setting Device ${device.deviceName} with Temperature ${temp}ºC`)
-				return dolphinApi.setFixedTemperature(device.deviceName, temp)
-					.then(setUpdate)
-					.catch(err => {
-						log.error('The plugin could not set the state - ERROR OCCURRED:')
-						log.error(err.message || err.stack)
-					})
+				markUserEdit()
+				device.state.targetTemperature = temp
+				scheduleHeat()
+				return Promise.resolve()
 			},
 
 			ShowerSwitch: (numberOfShowers) => {
-				device.boilRequested = true
+				const drop = (device.state.showerTemperature || []).find(shower => shower.drop == numberOfShowers)
+				device.boilTarget = drop ? drop.temp : null
 				log.easyDebug(`Turning ON Device ${device.deviceName} for ${numberOfShowers} Showers`)
 				return dolphinApi.turnOn(device.deviceName, '', numberOfShowers)
 					.then(setUpdate)

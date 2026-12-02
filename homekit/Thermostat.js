@@ -22,7 +22,7 @@ class Thermostat {
 		this.name = device.name || `Dolphin ${this.deviceName}`
 		this.displayName = this.name
 		this.showerSwitches = {}
-		this.boilRequested =  false
+		this.boilTarget = null
 
 		this.UUID = this.api.hap.uuid.generate(this.id.toString())
 		this.accessory = platform.cachedAccessories.find(accessory => accessory.UUID === this.UUID)
