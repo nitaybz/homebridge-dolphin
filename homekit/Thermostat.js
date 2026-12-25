@@ -1,3 +1,5 @@
+const repairCachedPerms = require('./repairCachedPerms')
+
 let Characteristic, Service
 
 class Thermostat {
@@ -126,6 +128,9 @@ class Thermostat {
 				minStep: 1
 			})
 			.onSet(this.stateManager.set.TargetTemperature)
+
+		const { ValvePosition, ProgramCommand, ProgramData } = this.customCharacteristic
+		repairCachedPerms(this.ThermostatService, [ValvePosition, ProgramCommand, ProgramData], this.log)
 
 		if (this.enableHistoryStorage) {
 			this.log.easyDebug('Starting optional Characteristics for History...')
