@@ -34,8 +34,8 @@ const setup = (initialState) => {
 		calls: [],
 		getState: async () => ({ ...serverState }),
 		setFixedTemperature: async (name, temp) => { api.calls.push(['setFixedTemperature', temp]); return { Status: { ...serverState } } },
-		turnOff: async () => { api.calls.push(['turnOff']); return { Status: { ...serverState } } },
-		turnOn: async (name, t, q) => { api.calls.push(['turnOn', q]); return { Status: { ...serverState } } },
+		turnOff: async () => { api.calls.push(['turnOff']); return { Success: 'Done' } },
+		turnOn: async (name, temp) => { api.calls.push(['turnOn', temp]); return { Success: 'Done' } },
 		getAmountOfShowers: async () => ({ totalShowers: 0 }),
 	}
 	const log = () => {}
@@ -132,4 +132,32 @@ test('refresh error marks the sensor, not the thermostat', async () => {
 	api.getState = async () => { throw new Error('boom') }
 	sm.get.refreshState(); await flush(10)
 	assert.ok(!device.ThermostatService.chars.has('OccupancyDetected'))
+})
+
+test('shower switch heats to the temperature Dolphin lists for that many showers', async () => {
+	setup()
+	device.state.showerTemperature = [{ drop: 1, temp: 41 }, { drop: 2, temp: 53 }]
+	await sm.set.ShowerSwitch(2)
+	assert.deepStrictEqual(api.calls, [['turnOn', 53]])
+	await assert.rejects(sm.set.ShowerSwitch(5))
+	assert.strictEqual(api.calls.length, 1)
+})
+
+test('shower switch still reports hot water when the boiler is slow to show as ON', async () => {
+	setup()
+	device.state.showerTemperature = [{ drop: 2, temp: 53 }]
+	await sm.set.ShowerSwitch(2)
+	await flush(2000) // first read: still OFF
+	Object.assign(serverState, { Power: 'ON', Temperature: 53 })
+	sm.get.refreshState(); await flush(10)
+	assert.strictEqual(sensorPulses(), 1)
+})
+
+test('turning OFF reads the new state shortly after', async () => {
+	setup()
+	device.state.Power = 'ON'
+	await sm.set.TargetHeatingCoolingState(0)
+	await flush(2000)
+	assert.strictEqual(device.state.Power, 'OFF')
+	assert.strictEqual(device.ThermostatService.getCharacteristic(Characteristic.CurrentHeatingCoolingState).value, 0)
 })
