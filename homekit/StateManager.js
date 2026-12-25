@@ -61,7 +61,7 @@ module.exports = (device, platform) => {
 				device.ThermostatService.getCharacteristic(Characteristic.TargetHeatingCoolingState).updateValue(0)
 
 			// boiler is fully off (and not just about to start): forget the pending "hot water" request
-			if (device.state.fixedTemperature !== 'ON' && !userEditing)
+			if (device.state.fixedTemperature !== 'ON' && !userEditing && !(Date.now() < device.showerStartUntil))
 				device.boilTarget = null
 			device.ThermostatService.getCharacteristic(Characteristic.CurrentHeatingCoolingState).updateValue(0)
 			if (device.loggingService) {
@@ -97,6 +97,14 @@ module.exports = (device, platform) => {
 		const state = res && res.Status
 		if (state)
 			setTimeout(() => updateDeviceState(state), 1000)
+		else
+			// turning on once or off doesn't return the new state: read it shortly after.
+			// If that fails, the regular refresh catches up.
+			setTimeout(() => {
+				dolphinApi.getState(device.deviceName)
+					.then(updateDeviceState)
+					.catch(err => log.easyDebug(`Can't read the new state yet: ${err}`))
+			}, 2000)
 	}
 
 	const errHandler = (err) => {
@@ -174,6 +182,7 @@ module.exports = (device, platform) => {
 					cancelPendingHeat()
 					device.boilTarget = null
 					device.userEditUntil = null
+					device.showerStartUntil = null
 					log.easyDebug(`Turning OFF Device ${device.deviceName}`)
 					return dolphinApi.turnOff(device.deviceName)
 						.then(setUpdate)
@@ -195,9 +204,16 @@ module.exports = (device, platform) => {
 
 			ShowerSwitch: (numberOfShowers) => {
 				const drop = (device.state.showerTemperature || []).find(shower => shower.drop == numberOfShowers)
-				device.boilTarget = drop ? drop.temp : null
-				log.easyDebug(`Turning ON Device ${device.deviceName} for ${numberOfShowers} Showers`)
-				return dolphinApi.turnOn(device.deviceName, '', numberOfShowers)
+				// the API heats to a temperature, so use the one Dolphin lists for this many showers
+				if (!drop) {
+					log.error(`Can't heat for ${numberOfShowers} showers: Dolphin didn't report the temperature it needs`)
+					return Promise.reject(HapError())
+				}
+				device.boilTarget = drop.temp
+				// the boiler may still read as off for a moment: don't forget the "hot water" request
+				device.showerStartUntil = Date.now() + USER_EDIT_GRACE_MS
+				log.easyDebug(`Turning ON Device ${device.deviceName} for ${numberOfShowers} Showers (${drop.temp}ºC)`)
+				return dolphinApi.turnOn(device.deviceName, drop.temp)
 					.then(setUpdate)
 					.catch(errHandler)
 			}

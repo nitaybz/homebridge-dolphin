@@ -1,49 +1,52 @@
 const axios = require('axios');
 const FormData = require('form-data');
 
-let log, token
+// Dolphin's cloud has two versions of its API, each with its own login key:
+//   HA/V1 - used by Dolphin's Home Assistant integration. State and commands go here.
+//   V2    - the older one. Only "Showers Today" still needs it (HA/V1 has no getAmountOfShowers).
+const API_HOST = 'https://api.dolphinboiler.com'
+const HA_V1 = {
+	url: `${API_HOST}/HA/V1`,
+	loginEndpoint: 'getAPIkey.php',
+	keyField: 'API_Key',
+	// answers with the key itself as plain text, or "failed"
+	readKey: response => typeof response === 'string' && response.trim().length >= 20 ? response.trim() : null
+}
+const V2 = {
+	url: `${API_HOST}/V2`,
+	loginEndpoint: 'getSecretKey.php',
+	keyField: 'secretKey',
+	readKey: response => response && response.access_token
+}
 const REQUEST_TIMEOUT = 10000
+
+let log
 
 module.exports = function (platform) {
 	log = platform.log
 	let statePromise
-	let tokenPromise
+	const keys = new Map()
+	const loginPromises = new Map()
 
-	const getSecretKey = () => {
-		if (token)
-			return Promise.resolve(token)
+	const getKey = (api) => {
+		if (keys.has(api))
+			return Promise.resolve(keys.get(api))
 
-		if (!tokenPromise) {
-			tokenPromise = new Promise((resolve, reject) => {
-				let data = new FormData();
-				data.append('email', platform.email);
-				data.append('password', platform.password);
-				
-				const config = {
-					method: 'post',
-					url: 'https://api.dolphinboiler.com/V2/getSecretKey.php',
-					headers: { 
-						...data.getHeaders()
-					},
-					data : data
-				}
-
-				axiosRequest(config)
-					.then(response => {
-						if (response.access_token) {
-							token = response.access_token
-							resolve(token)
-						} else reject(response)
-					})
-					.catch(error => {
-						reject(error)
-					})
-					.finally(() => {
-						tokenPromise = null
-					})
-			})
+		if (!loginPromises.has(api)) {
+			const login = post(api, api.loginEndpoint, { email: platform.email, password: platform.password }, true)
+				.then(response => {
+					const key = api.readKey(response)
+					if (!key)
+						throw new Error('Dolphin login failed (wrong email or password, or a problem at Dolphin)')
+					keys.set(api, key)
+					return key
+				})
+				.finally(() => {
+					loginPromises.delete(api)
+				})
+			loginPromises.set(api, login)
 		}
-		return tokenPromise
+		return loginPromises.get(api)
 	}
 
 	const isAuthError = (err) => {
@@ -53,38 +56,23 @@ module.exports = function (platform) {
 
 	// Send a request that needs the account key. If Dolphin refuses the saved key
 	// (for example after a server-side change), log in again once and retry.
-	const authedRequest = async (endpoint, fields, retried = false) => {
-		let secretKey
+	const authedRequest = async (api, endpoint, fields, retried = false) => {
+		let key
 		try {
-			secretKey = await getSecretKey()
+			key = await getKey(api)
 		} catch (err) {
-			log.easyDebug(`Can't Get Secret Key: ${err}`)
+			log.easyDebug(`Can't get Dolphin login key: ${err}`)
 			throw err
 		}
 
-		const data = new FormData()
-		for (const [key, value] of Object.entries(fields))
-			data.append(key, value)
-		data.append('email', platform.email)
-		data.append('secretKey', secretKey)
-
-		const config = {
-			method: 'post',
-			url: `https://api.dolphinboiler.com/V2/${endpoint}`,
-			headers: {
-				...data.getHeaders()
-			},
-			data : data
-		}
-
 		try {
-			return await axiosRequest(config)
+			return await post(api, endpoint, { ...fields, email: platform.email, [api.keyField]: key })
 		} catch (err) {
 			if (!retried && isAuthError(err)) {
 				log('Dolphin refused the saved login key, logging in again...')
-				if (token === secretKey)
-					token = null
-				return authedRequest(endpoint, fields, true)
+				if (keys.get(api) === key)
+					keys.delete(api)
+				return authedRequest(api, endpoint, fields, true)
 			}
 			throw err
 		}
@@ -94,7 +82,7 @@ module.exports = function (platform) {
 	
 		getState: (deviceName) => {
 			if (!statePromise) {
-				statePromise = authedRequest('getMainScreenData.php', { deviceName })
+				statePromise = authedRequest(HA_V1, 'getMainScreenData.php', { deviceName })
 					.finally(() => {
 						statePromise = null
 					})
@@ -103,15 +91,19 @@ module.exports = function (platform) {
 		},
 	
 		setFixedTemperature: (deviceName, targetTemperature) => {
-			return authedRequest('setFixedTemperature.php', { deviceName, temperature: targetTemperature || '' })
+			return authedRequest(HA_V1, 'setFixedTemperature.php', { deviceName, temperature: targetTemperature || '' })
 		},
 	
-		turnOn: (deviceName, targetTemperature, quantity) => {
-			return authedRequest('turnOnManually.php', { deviceName, quantity: quantity || '', targetTemperature: targetTemperature || '' })
+		// Heat once up to a temperature (HA/V1 doesn't take a number of showers)
+		turnOn: (deviceName, targetTemperature) => {
+			return authedRequest(HA_V1, 'turnOnManually.php', { deviceName, temperature: targetTemperature })
 		},
 	
 		turnOff: (deviceName) => {
-			return authedRequest('turnOffManually.php', { deviceName })
+			// The boiler may be on at a fixed temperature or just once: stop both
+			return authedRequest(HA_V1, 'turnOffFixedTemperature.php', { deviceName })
+				.catch(err => log.easyDebug(`Can't turn off the fixed temperature: ${err}`))
+				.then(() => authedRequest(HA_V1, 'turnOffManually.php', { deviceName }))
 		},
 
 		getAmountOfShowers: (deviceName, resetHour) => {
@@ -122,7 +114,7 @@ module.exports = function (platform) {
 				startDateTime = new Date(new Date().setHours(resetHour - 24,0,0,0))
 				endDateTime = new Date(new Date().setHours(resetHour,0,0,0))
 			}
-			return authedRequest('getAmountOfShowers.php', {
+			return authedRequest(V2, 'getAmountOfShowers.php', {
 				deviceName,
 				startDateTime: toLocalISOString(startDateTime),
 				endDateTime: toLocalISOString(endDateTime)
@@ -131,24 +123,34 @@ module.exports = function (platform) {
 	}
 }
 
-const axiosRequest = (config) => {
+const post = (api, endpoint, fields, isLogin = false) => {
+	const data = new FormData()
+	for (const [name, value] of Object.entries(fields))
+		data.append(name, value)
+
 	return new Promise((resolve, reject) => {
-		config.timeout = REQUEST_TIMEOUT
-		axios(config)
-			.then(function (response) {
-				const res = response
-				if (res.error || res.data.Error) {
-					reject(res.error || res.data.Error)
+		axios({
+			method: 'post',
+			url: `${api.url}/${endpoint}`,
+			headers: {
+				...data.getHeaders()
+			},
+			data: data,
+			timeout: REQUEST_TIMEOUT
+		})
+			.then(response => {
+				if (response.data && response.data.Error) {
+					reject(response.data.Error)
 					return
 				}
-				log.easyDebug('Response:', JSON.stringify(res.data))
-				resolve(res.data)
+				// a login answers with the key: keep it out of the log
+				log.easyDebug('Response:', isLogin ? '(login key)' : JSON.stringify(response.data))
+				resolve(response.data)
 			})
-			.catch(function (error) {
+			.catch(error => {
 				try {
-					const errMessage = error.toJSON().message
-					reject(errMessage)
-				} catch(err) {
+					reject(error.toJSON().message)
+				} catch (err) {
 					reject(error)
 				}
 			})
